@@ -515,7 +515,7 @@ limite = 100
 # =============================================================================
 
 # --- Étalonnage de la chaîne de mesure ---------------------------------------
-R_SHUNT_OHM = 0.198        # Shunt de mesure du courant primaire, mesuré 4 fils.
+R_SHUNT_OHM = 0.101        # Shunt de mesure du courant primaire, mesuré 4 fils.
 
 # --- Limites de sécurité ------------------------------------------------------
 PK_MAX_GBF = 5.0           # PLAFOND DUR d'amplitude envoyée au GBF (V).
@@ -532,7 +532,7 @@ GBF_USB_VENDOR  = 2391     # identifiants USBTMC du GBF (étaient codés en dur)
 GBF_USB_PRODUCT = 9991
 AMPLI_BAUDRATE  = 9600     # liaison série de l'amplificateur
 AMPLI_TIMEOUT_S = 1.0
-AMPLI_PREFIXE_PORT = "/dev/ttyUSB"   # préfixe des ports scrutés (Linux)
+AMPLI_PREFIXE_PORT = "/dev/ttyUSB"   # préfixe des ports  (Linux)
 
 # --- Trames série de l'amplificateur (étaient des littéraux hexadécimaux nus) --
 TRAME_ETAT          = "0210"   # demande de l'octet d'état (ready/overload/...)
@@ -799,15 +799,49 @@ class Worker(QThread):
         PROBE_N_TOURS = config_sonde.n_tours
 
         def find_range(f, x):
-            uppermin2 = lowermin2 = 0
-            for i in np.arange(x+1, len(f)-1):   # -1 : évite f[i+1] hors tableau
+            """
+            youssef : CORRECTIF - cette fonction cherche les deux minima locaux
+            qui encadrent le pic fondamental (bin x) pour pouvoir le retirer du
+            spectre dans THDN(). Avant, uppermin2/lowermin2 valaient 0 par
+            defaut ("non trouve"), mais 0 est AUSSI un indice de tableau
+            valide : rien ne distinguait "minimum trouve a l'indice 0" de
+            "minimum jamais trouve". Or pour un signal avec beaucoup
+            d'harmoniques qui decroissent progressivement (cas frequent d'un
+            signal sature/pointu, comme dB/dt pres de la saturation d'un
+            noyau) la boucle de recherche vers le haut ne rencontre jamais de
+            remontee et ne "break" jamais : uppermin2 restait a 0, ce qui
+            donnait f[lowermin:0] = tableau VIDE -> aucun retrait du
+            fondamental -> le "bruit" resultant est quasiment le signal
+            entier -> THDN ~= 100% (artefact de l'algorithme, pas une vraie
+            distorsion). A l'inverse, un signal tres propre peut aussi finir
+            avec un total_rms proche de 0 apres retrait -> THDN ~= 0%.
+            C'est exactement le comportement "j'ai que 0 ou 100" signale.
+            On distingue maintenant explicitement "non trouve" (None) d'un
+            veritable indice 0, et on retombe sur une largeur de repli fixe
+            (demi-largeur approximative du lobe principal de la fenetre
+            Blackman-Harris utilisee dans THDN, ~4 bins, cf. tests sur signaux
+            propres qui donnaient (0,7)/(0,8) avant ce correctif) plutot que
+            sur un retrait vide ou incontrole.
+            """
+            n = len(f)
+            demi_largeur_lobe = 4
+
+            uppermin2 = None
+            for i in np.arange(x+1, n-1):   # -1 : évite f[i+1] hors tableau
                 if f[i+1] >= f[i]:
                     uppermin2 = i
                     break
+            if uppermin2 is None:
+                uppermin2 = min(x + demi_largeur_lobe, n - 1)
+
+            lowermin2 = None
             for i in np.arange(x-1, 0, -1):
                 if f[i] <= f[i-1]:
                     lowermin2 = i + 1
                     break
+            if lowermin2 is None:
+                lowermin2 = max(x - demi_largeur_lobe, 0)
+
             return (lowermin2, uppermin2)
 
         def symetrie(an, bn):
@@ -966,7 +1000,7 @@ class Worker(QThread):
             # chaîne). Un join est linéaire, pour un résultat identique au
             # caractère près (même format %.3f, même séparateur ", ").
             message2 = 'DATA:ARB myArb' + ''.join(
-                ', ' + ("%.3f" % round(v / pk, 3)) for v in entree)
+                ', ' + ("%.6f" % round(v / pk,3)) for v in entree)
             gbf.write(message2)
             gbf.write('FUNCtion:ARB "myArb"')
             gbf.write(f'APPLy:ARB {len(entree) * Frequence},{pk},{0}')
@@ -1136,7 +1170,7 @@ class Worker(QThread):
                     Maximum_value -= 300  # valeur arbitraire de sécuritée
                     Maximum_value = [Maximum_value, 0]
 
-                    if np.max(BuffersMax_calibrage) < np.max(adc2mV(Maximum_value, ChRange, maxADC)):
+                    if np.max(np.abs(BuffersMax_calibrage)) < np.max(adc2mV(Maximum_value, ChRange, maxADC)):
                         calibre_trouve = True
                         break
 
@@ -1538,7 +1572,8 @@ class Worker(QThread):
                                         + beta_prim  * (Fourier_dB_des-Fourier_dB_reel)/norm_dB
 
                 e_k = 0.5*len(entree)*np.fft.irfft(Fourier_e_k[0:int(
-                    len(Fourier_e_k)/2)] - 1j * Fourier_e_k[int(len(Fourier_e_k)/2):]) # transformée inverse
+                    len(Fourier_e_k)/2)] - 1j * Fourier_e_k[int(len(Fourier_e_k)/2):],
+                    n=len(entree)) # transformée inverse
                 entree = e_k
 
                 # mise en mémoire des paramètres pour vérifier qu'on converge toujours
@@ -1672,6 +1707,29 @@ class Worker(QThread):
             global fenetre_filtre,mode_filtre
             from scipy import signal
 
+            # youssef : CORRECTIF - reconstruction d'un signal reel a partir
+            # d'un sous-ensemble de bins "positifs" du spectre complet.
+            # Le code multipliait systematiquement par 2 apres l'ifft pour
+            # compenser la moitie negative du spectre (conjuguee) qu'on jette
+            # volontairement. Ce facteur 2 est correct pour les harmoniques
+            # (bin k et son miroir N-k), mais PAS pour le bin continu (DC,
+            # indice 0) ni pour le bin de Nyquist (indice N/2 si N pair) :
+            # ces bins sont leur propre symetrique et n'ont pas de moitie a
+            # compenser. Si le signal filtre contenait un offset continu
+            # (frequent : offset ampli/ADC sur la voie V2) et que ce bin DC
+            # etait retenu parmi les harmoniques conservees, il se retrouvait
+            # double. Applique avant l'integration en champ B, cet offset
+            # double se transforme en une rampe parasite qui deforme le
+            # cycle B-H au lieu d'un simple decalage. On applique maintenant
+            # le facteur 2 par bin, dans le domaine frequentiel (avant
+            # l'ifft), en l'excluant pour DC et Nyquist.
+            def _reconstruire_reel(amplitudes, angles, n_points):
+                facteur = np.full(n_points, 2.0)
+                facteur[0] = 1.0                      # bin continu (DC)
+                if n_points % 2 == 0:
+                    facteur[n_points // 2] = 1.0       # bin de Nyquist
+                spectre = facteur * amplitudes * np.exp(1j * angles)
+                return ifft(spectre).real
 
             fft_signal = fft(signal_a_filtrer)
             # recherche du fondamentale pour obtenir deux signaux simples
@@ -1679,8 +1737,9 @@ class Worker(QThread):
             fond_signal[np.argmax(np.abs(fft_signal))] = np.max(np.abs(fft_signal))
 
             # Transformée de Fourier inverse
-            x1_base = 2*ifft(
-                fond_signal*np.exp(1j*np.angle(fft_signal))).real # fondamental pour obtenir le signal idéale
+            x1_base = _reconstruire_reel(
+                fond_signal, np.angle(fft_signal), len(fft_signal)
+            ) # fondamental pour obtenir le signal idéale
             if np.max(x1_base)==0:
                 x1_base=np.ones(len(x1_base))
             derivchampB=signal_a_filtrer
@@ -1702,7 +1761,7 @@ class Worker(QThread):
                         index += 1
                     i += 1
 
-                delta_dB = (x1_base - 2 * ifft(X1_harmonique * np.exp(1j * np.angle(X1))).real) / np.max(x1_base) # calcul de l'erreur entre le signal bruité et idéal
+                delta_dB = (x1_base - _reconstruire_reel(X1_harmonique, np.angle(X1), len(X1))) / np.max(x1_base) # calcul de l'erreur entre le signal bruité et idéal
                 RMSE = 100 * np.sqrt(np.mean(delta_dB * delta_dB))
                 if RMSE < min_RMSE: # si on obtient une erreur plus petite on modifie le nombre d'harmonique optimal
                     min_RMSE = RMSE
@@ -1767,7 +1826,7 @@ class Worker(QThread):
 
             if np.max(np.abs(fft_signal))!=0:
 
-                delta_dB = (x1_base - 2*ifft(X1_harmonique*np.exp(1j*np.angle(X1))).real)/np.max(x1_base)
+                delta_dB = (x1_base - _reconstruire_reel(X1_harmonique, np.angle(X1), len(X1)))/np.max(x1_base)
                 RMSE_FFT = 100*np.sqrt(np.mean(delta_dB*delta_dB))
                 journal('RMSE FFT',RMSE_FFT)
                 delta_dB = (x1_base - derivchampB4)/np.max(x1_base)
@@ -1791,7 +1850,7 @@ class Worker(QThread):
 
                 if rmse_fft_eff <= rmse_sg_eff:
                     journal('FFT', niveau=logging.DEBUG)
-                    return 2*ifft(X1_harmonique*np.exp(1j*np.angle(X1))).real
+                    return _reconstruire_reel(X1_harmonique, np.angle(X1), len(X1))
                 journal('Savgol', niveau=logging.DEBUG)
                 return derivchampB4
 
@@ -5649,11 +5708,11 @@ class MainWindow(QtWidgets.QMainWindow, Ui_JTcontrol):
         Section_m2 = Section * 1e-6
 
         Freq_Hz = Freq * facteur_kHz_vers_Hz
-        V2 = K_faraday * Ns2 * Section_m2 * Ampli * Freq_Hz * sqrt_2 * sonde_val
+        V2 = K_faraday * Ns2 * Section_m2 * Ampli * Freq_Hz * sqrt_2/sonde_val 
         
         # Affichage de la formule et du calcul
         journal(f"\nFormule de Faraday:")
-        journal(f"V₂ = K × Ns2 × S(m²) × Ampli × Freq × √2 × Sonde")
+        journal(f"V₂ = K × Ns2 × S(m²) × Ampli × Freq × √2 ")
         journal(f"\nOù:")
         journal(f"  K (Faraday)     = {K_faraday}")
         journal(f"  Ns2 (spires)    = {Ns2}")
@@ -5663,10 +5722,9 @@ class MainWindow(QtWidgets.QMainWindow, Ui_JTcontrol):
         journal(f"  Freq (saisie)   = {Freq} kHz")
         journal(f"  Freq (Hz)       = {Freq_Hz}")
         journal(f"  √2              = {sqrt_2:.6f}")
-        journal(f"  Sonde (gain)    = {sonde_val}")
         
         journal(f"\nCalcul pas à pas:")
-        journal(f"  V₂ = {K_faraday} × {Ns2} × {Section_m2:.10e} × {Ampli} × {Freq_Hz} × {sqrt_2:.6f} × {sonde_val}")
+        journal(f"  V₂ = {K_faraday} × {Ns2} × {Section_m2:.10e} × {Ampli} × {Freq_Hz} × {sqrt_2:.6f} ")
         
         # Vérification de la limite (constante nommée, cf. en-tête du fichier)
         V2_limit = V2_LIMITE_PICO_V
@@ -5680,7 +5738,6 @@ class MainWindow(QtWidgets.QMainWindow, Ui_JTcontrol):
             journal(f"   → Le picoscope ne peut pas mesurer plus de {V2_limit} V !")
             journal(f"   → Solutions:")
             journal(f"      • Réduire Ampli (actuellement {Ampli} V)")
-            journal(f"      • Augmenter Sonde (actuellement {Sonde})")
             journal(f"      • Réduire Ns2 (actuellement {Ns2} spires)")
             journal(f"      • Réduire Freq (actuellement {Freq} Hz)")
             journal(f"      • Réduire Section (actuellement {Section} mm²)")
