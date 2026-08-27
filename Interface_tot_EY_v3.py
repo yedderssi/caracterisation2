@@ -31,8 +31,12 @@ from PyQt5 import QtWidgets, uic
 
 # Empêche les conflits de plugins Qt sous Linux
 # (doit rester AVANT la création de la QApplication)
+#os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
+# --- Environnement Qt : forcé ici pour être indépendant du mode de lancement
+#     (terminal, Spyder, raccourci bureau) ---
 os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
-
+os.environ.setdefault("QT_QPA_PLATFORM", "xcb")   # XWayland plutôt que Wayland natif
+os.environ.setdefault("QT_STYLE_OVERRIDE", "Fusion")
 from PyQt5.QtGui import QIcon, QColor
 from PyQt5.QtWidgets import (QAction, QActionGroup,
                              QColorDialog, QTableWidgetItem, QDialogButtonBox,
@@ -5863,7 +5867,11 @@ if __name__ == "__main__":
     app = QtWidgets.QApplication.instance()
     if app is None:
         app = QtWidgets.QApplication(sys.argv)
-    
+    app.setStyle("Fusion")
+    from PyQt5.QtGui import QFont
+    app.setFont(QFont("DejaVu Sans", 10))
+    if not QIcon.hasThemeIcon("network-transmit"):
+       QIcon.setThemeName("breeze")        # ou "Adwaita"
     window = MainWindow()
     window.show()
     
